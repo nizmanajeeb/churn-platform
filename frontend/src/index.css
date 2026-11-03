@@ -1,0 +1,297 @@
+@import './styles/tokens.css';
+
+/* Global Reset & Base */
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  background-color: var(--bg-page);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-base);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  min-height: 100vh;
+}
+
+/* Page load micro-fade */
+#root {
+  animation: pageFadeIn 150ms ease-out forwards;
+}
+
+@keyframes pageFadeIn {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Accessible focus outlines */
+:focus-visible {
+  outline: 2px solid var(--accent-orange);
+  outline-offset: 2px;
+}
+
+/* Selection */
+::selection {
+  background: var(--accent-yellow);
+  color: var(--ink);
+}
+
+/* Typography styles */
+h1, h2, h3, h4, h5, h6 {
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+}
+
+h1 { font-size: var(--font-size-2xl); }
+h2 { font-size: var(--font-size-xl); }
+h3 { font-size: var(--font-size-lg); }
+
+.label-mono {
+  font-size: var(--font-size-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.kpi-val {
+  font-size: var(--font-size-kpi);
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.underlined-val {
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+/* Base Card / Bordered Panel */
+.panel-bordered {
+  background: var(--surface);
+  border: var(--border-solid);
+  border-radius: var(--border-radius);
+  padding: var(--space-4);
+  position: relative;
+}
+
+.panel-bordered-alt {
+  background: var(--surface-alt);
+  border: var(--border-solid);
+  border-radius: var(--border-radius);
+  padding: var(--space-4);
+}
+
+/* Neo-brutalist Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 8px 16px;
+  border: var(--border-solid);
+  border-radius: var(--border-radius);
+  cursor: pointer;
+  text-decoration: none;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--btn-offset);
+  transition: transform 100ms ease, box-shadow 100ms ease, background-color 100ms ease;
+}
+
+.btn:hover {
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 var(--ink);
+}
+
+.btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: var(--btn-offset-active);
+}
+
+.btn-orange {
+  background: var(--accent-orange);
+  color: var(--ink);
+}
+
+.btn-orange:hover {
+  background: var(--accent-orange-dark);
+  color: #FFF;
+}
+
+.btn-yellow {
+  background: var(--accent-yellow);
+  color: var(--ink);
+}
+
+.btn-sm {
+  padding: 4px 10px;
+  font-size: var(--font-size-xs);
+  box-shadow: 2px 2px 0 var(--ink);
+}
+
+.btn-sm:hover {
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+/* Form Controls */
+.input-mono, .select-mono, .textarea-mono {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-base);
+  padding: 8px 12px;
+  background: var(--surface-card);
+  border: var(--border-solid);
+  border-radius: var(--border-radius);
+  color: var(--ink);
+  outline: none;
+  transition: border-color 100ms ease;
+}
+
+.input-mono:focus, .select-mono:focus, .textarea-mono:focus {
+  border-color: var(--accent-orange);
+  box-shadow: 0 0 0 2px var(--accent-orange);
+}
+
+.field-error-box {
+  background: #FFF1EA;
+  border: 1.5px solid var(--accent-orange);
+  color: var(--accent-orange-dark);
+  padding: 4px 8px;
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  margin-top: 4px;
+}
+
+/* Tab Pills */
+.pill-container {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.pill-btn {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 6px 14px;
+  border: var(--border-solid);
+  border-radius: var(--border-radius);
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  transition: all 100ms ease;
+}
+
+.pill-btn:hover {
+  background: var(--surface-alt);
+}
+
+.pill-btn.active {
+  background: var(--accent-orange);
+  color: var(--ink);
+  box-shadow: 2px 2px 0 var(--ink);
+  transform: translate(-1px, -1px);
+}
+
+/* Badges */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 8px;
+  border: var(--border-solid);
+  border-radius: var(--border-radius);
+}
+
+.badge-high {
+  background: var(--accent-orange);
+  color: var(--ink);
+}
+
+.badge-medium {
+  background: var(--accent-yellow);
+  color: var(--ink);
+}
+
+.badge-low {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.badge-demo {
+  background: var(--accent-yellow);
+  color: var(--ink);
+  border: var(--border-solid);
+}
+
+/* Skeleton loader */
+.skeleton-box {
+  background: var(--surface-alt);
+  border: 1px dashed var(--ink-faint);
+  animation: skeletonPulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes skeletonPulse {
+  0% { opacity: 0.6; }
+  100% { opacity: 1; }
+}
+
+/* Responsive tables */
+.table-container {
+  width: 100%;
+  overflow-x: auto;
+  border: var(--border-solid);
+  background: var(--surface);
+}
+
+table.neo-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+table.neo-table th {
+  background: var(--surface-alt);
+  border-bottom: var(--border-solid);
+  padding: 10px 14px;
+  font-size: var(--font-size-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink);
+  font-weight: 700;
+}
+
+table.neo-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--surface-alt);
+  font-size: var(--font-size-sm);
+  color: var(--ink);
+}
+
+table.neo-table tr:last-child td {
+  border-bottom: none;
+}
+
+table.neo-table tr:hover td {
+  background: var(--surface-card);
+}

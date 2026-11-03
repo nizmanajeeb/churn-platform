@@ -1,0 +1,54 @@
+:root {
+  /* Neo-brutalist warm editorial palette */
+  --bg-page: #E9DCC3;
+  --surface: #FBEBD0;
+  --surface-alt: #F5E1BC;
+  --surface-card: #FFF8EE;
+  --accent-yellow: #F9DC3A;
+  --accent-orange: #F26B21;
+  --accent-orange-dark: #D4560F;
+  --ink: #1A1A1A;
+  --ink-muted: #5A544A;
+  --ink-faint: #8E8679;
+  --border: #1A1A1A;
+
+  /* Risk semantics */
+  --risk-high: #F26B21;
+  --risk-medium: #F9DC3A;
+  --risk-low: #FBEBD0;
+  --success-green: #2E7D32;
+
+  /* Typography */
+  --font-mono: 'Space Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-base: 13px;
+  --font-size-md: 15px;
+  --font-size-lg: 18px;
+  --font-size-xl: 22px;
+  --font-size-2xl: 28px;
+  --font-size-kpi: 36px;
+
+  /* Spacing Scale (8px system) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Border & Shape */
+  --border-width: 2px;
+  --border-solid: 2px solid var(--ink);
+  --border-radius: 2px;
+  --btn-offset: 3px 3px 0 var(--ink);
+  --btn-offset-active: 1px 1px 0 var(--ink);
+
+  /* Layout */
+  --frame-max-width: 1380px;
+  --sidebar-width: 200px;
+  --topbar-height: 56px;
+  --status-strip-height: 38px;
+}

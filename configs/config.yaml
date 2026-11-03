@@ -1,0 +1,47 @@
+# Customer Churn Platform Configuration
+# Central configuration file for ML pipeline, training hyperparameters, and business economics.
+
+paths:
+  raw_data_path: "data/raw/telco_churn.csv"
+  models_dir: "models"
+  model_path: "models/model.joblib"
+  metadata_path: "models/metadata.json"
+  reports_dir: "reports"
+  metrics_path: "reports/metrics.json"
+  watchlist_path: "data/watchlist.json"
+
+split:
+  seed: 42
+  test_size: 0.2
+  cv_folds: 5
+  val_size: 0.2  # Carved from training set for cost-based threshold tuning
+
+# Business cost parameters for expected cost minimization:
+# - Missed churner (False Negative): Customer leaves undetected; average customer acquisition/lifetime lost value = $300.
+# - False alarm (False Positive): Customer flagged unnecessarily; cost of retention incentive/discount offer = $50.
+business_costs:
+  cost_missed_churner: 300.0
+  cost_false_alarm: 50.0
+
+# Registered candidate models and hyperparameters
+model_params:
+  dummy:
+    strategy: "most_frequent"
+  logistic_regression:
+    max_iter: 1000
+    class_weight: "balanced"
+    solver: "lbfgs"
+  logistic_regression_no_weights:
+    max_iter: 1000
+    class_weight: null
+    solver: "lbfgs"
+  random_forest:
+    n_estimators: 100
+    max_depth: 8
+    min_samples_split: 10
+    class_weight: "balanced"
+  gradient_boosting:
+    max_iter: 100
+    max_depth: 5
+    min_samples_leaf: 20
+    class_weight: "balanced"
