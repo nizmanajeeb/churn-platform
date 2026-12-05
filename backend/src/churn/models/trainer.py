@@ -23,6 +23,38 @@ from churn.utils.decorators import timed
 logger = logging.getLogger("churn.trainer")
 
 
+def split_train_test(
+    df: pd.DataFrame,
+    test_size: float = 0.2,
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray]:
+    """Reproduces the exact stratified train/test split used during training.
+
+    Exposed as a single shared function so training, held-out lift analysis,
+    retention planner backtesting, and upload drift baselines all partition
+    the dataset identically. Never includes 'customerID' or 'Churn' in X.
+
+    Args:
+        df: Cleaned and feature-engineered DataFrame containing 'Churn'.
+        test_size: Fraction allocated to the held-out test set.
+        seed: Random state for reproducible stratification.
+
+    Returns:
+        Tuple[X_train, X_test, y_train, y_test]
+    """
+    cols_to_drop = [c for c in ["customerID", "Churn"] if c in df.columns]
+    X = df.drop(columns=cols_to_drop)
+    if df["Churn"].dtype == object:
+        y = (df["Churn"] == "Yes").astype(int).to_numpy()
+    else:
+        y = df["Churn"].to_numpy().astype(int)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=seed, stratify=y
+    )
+    return X_train, X_test, y_train, y_test
+
+
 def compute_training_statistics(X_train: pd.DataFrame) -> Dict[str, Any]:
     """Computes median for numeric and mode for categorical features from training data.
 
@@ -71,18 +103,11 @@ def train_pipeline(
     cv_folds = config.split.cv_folds
     val_size = config.split.val_size
 
-    # Separate X and y
-    cols_to_drop = [c for c in ["customerID", "Churn"] if c in df.columns]
-    X = df.drop(columns=cols_to_drop)
-    y = df["Churn"].values.astype(int)
-
-    logger.info(f"Dataset partitioned: {X.shape[0]} samples, {X.shape[1]} raw feature columns.")
-    logger.info(f"Class distribution: {np.sum(y == 1)} churners ({np.mean(y):.2%}), {np.sum(y == 0)} retained.")
-
-    # 1. Stratified Train / Test Split
-    X_train_full, X_test, y_train_full, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=seed, stratify=y
+    # 1. Stratified Train / Test Split (shared canonical function)
+    X_train_full, X_test, y_train_full, y_test = split_train_test(
+        df, test_size=test_size, seed=seed
     )
+    logger.info(f"Dataset partitioned: {len(X_train_full) + len(X_test)} samples, {X_train_full.shape[1]} raw feature columns.")
     logger.info(f"Train set: {len(X_train_full)} rows. Test set: {len(X_test)} rows.")
 
     # Compute baseline feature statistics on training data
@@ -202,7 +227,7 @@ def train_pipeline(
     )
 
     perm_importances: List[Dict[str, Any]] = []
-    for col_idx, col_name in enumerate(X.columns):
+    for col_idx, col_name in enumerate(X_train_full.columns):
         mean_imp = float(perm_result.importances_mean[col_idx])
         perm_importances.append(
             {
@@ -244,7 +269,7 @@ def train_pipeline(
         "test_results": test_evaluations,
         "permutation_importance": perm_importances,
         "training_statistics": train_stats,
-        "raw_features": list(X.columns),
+        "raw_features": list(X_train_full.columns),
         "encoded_features": feature_names,
     }
 

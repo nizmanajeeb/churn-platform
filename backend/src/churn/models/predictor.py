@@ -39,6 +39,12 @@ class ChurnPredictor:
             )
 
         self.pipeline: Pipeline = joblib.load(self.model_path)
+        # Force single-threaded inference at prediction time to avoid joblib pool spawn
+        # overhead and CPU contention across concurrent FastAPI requests.
+        clf = self.pipeline.named_steps.get("classifier")
+        if clf is not None and hasattr(clf, "n_jobs"):
+            clf.n_jobs = 1
+
         with open(self.metadata_path, "r", encoding="utf-8") as f:
             self.metadata: Dict[str, Any] = json.load(f)
 
@@ -65,8 +71,20 @@ class ChurnPredictor:
             return "Medium"
         return "Low"
 
+    def _score_dataframe(self, df_raw: pd.DataFrame) -> np.ndarray:
+        """Runs cleaning, feature engineering, and predict_proba once on a DataFrame."""
+        df_cleaned = clean_data(df_raw, drop_duplicates=False)
+        df_featured = engineer_features(df_cleaned)
+        cols_to_drop = [c for c in ["customerID", "Churn"] if c in df_featured.columns]
+        X = df_featured.drop(columns=cols_to_drop)
+        return self.pipeline.predict_proba(X)[:, 1]
+
     def predict_single(self, raw_input: Dict[str, Any]) -> Dict[str, Any]:
         """Predicts churn risk and computes top drivers for a single customer.
+
+        Builds ONE DataFrame containing the customer row plus all feature-replaced
+        counterfactual variants so clean_data, engineer_features, and predict_proba
+        execute once per request.
 
         Args:
             raw_input: Dictionary matching the customer schema.
@@ -75,19 +93,19 @@ class ChurnPredictor:
             Dict[str, Any]: Prediction result containing probability, risk band,
                             top drivers, detailed contributions, and recommended action.
         """
-        df_raw = pd.DataFrame([raw_input])
-        df_cleaned = clean_data(df_raw)
-        df_featured = engineer_features(df_cleaned)
+        customer_series = pd.Series(raw_input)
+        variant_meta, variant_dicts = self._build_driver_variants(customer_series)
 
-        cols_to_drop = [c for c in ["customerID", "Churn"] if c in df_featured.columns]
-        X = df_featured.drop(columns=cols_to_drop)
+        all_rows = [raw_input] + variant_dicts
+        probs = self._score_dataframe(pd.DataFrame(all_rows))
 
-        # Baseline churn probability for this customer
-        base_prob = float(self.pipeline.predict_proba(X)[0, 1])
+        base_prob = float(probs[0])
+        cf_probs = probs[1:]
         risk_band = self.assign_risk_band(base_prob)
 
-        # Model-agnostic feature driver attributions
-        top_drivers, contributions, action = self._compute_customer_drivers(df_raw.iloc[0], base_prob)
+        top_drivers, contributions, action = self._format_driver_outputs(
+            customer_series, base_prob, variant_meta, cf_probs
+        )
 
         return {
             "churn_probability": round(base_prob, 4),
@@ -99,42 +117,33 @@ class ChurnPredictor:
         }
 
     def predict_batch(self, df_raw: pd.DataFrame) -> pd.DataFrame:
-        """Batch scores customer records.
+        """Batch scores customer records in a single vectorized pipeline pass.
 
         Args:
-            df_raw: Raw DataFrame of customer records.
+            df_raw: Raw DataFrame of valid customer records.
 
         Returns:
-            pd.DataFrame: DataFrame augmented with churn_probability, risk_band, and top_drivers.
+            pd.DataFrame: DataFrame augmented with churn_probability and risk_band.
         """
-        df_cleaned = clean_data(df_raw)
-        df_featured = engineer_features(df_cleaned)
+        if df_raw.empty:
+            results = df_raw.copy()
+            results["churn_probability"] = pd.Series(dtype=float)
+            results["risk_band"] = pd.Series(dtype=object)
+            return results
 
-        cols_to_drop = [c for c in ["customerID", "Churn"] if c in df_featured.columns]
-        X = df_featured.drop(columns=cols_to_drop)
-
-        probs = self.pipeline.predict_proba(X)[:, 1]
-        bands = [self.assign_risk_band(p) for p in probs]
+        probs = self._score_dataframe(df_raw)
+        bands = [self.assign_risk_band(float(p)) for p in probs]
 
         results = df_raw.copy()
-        results["churn_probability"] = [round(float(p), 4) for p in probs]
+        results["churn_probability"] = np.round(probs.astype(float), 4)
         results["risk_band"] = bands
 
         return results
 
-    def _compute_customer_drivers(
-        self,
-        customer_series: pd.Series,
-        base_prob: float,
-    ) -> Tuple[List[str], List[Dict[str, Any]], str]:
-        """Computes top feature drivers using model-agnostic counterfactual replacement.
-
-        For each candidate feature, replaces the customer's observed value with the
-        training cohort's median (numeric) or mode (categorical). The resulting delta
-        in predicted churn probability (base_prob - counterfactual_prob) indicates how
-        much this feature specifically contributed to shifting the customer's risk.
-        """
-        # Key driver candidates to inspect
+    def _build_driver_variants(
+        self, customer_series: pd.Series
+    ) -> Tuple[List[Tuple[str, str, str]], List[Dict[str, Any]]]:
+        """Builds counterfactual row dicts replacing each differing key feature with baseline."""
         inspect_cols = [
             "Contract",
             "InternetService",
@@ -146,7 +155,9 @@ class ChurnPredictor:
             "PaperlessBilling",
         ]
 
-        contributions: List[Dict[str, Any]] = []
+        base_dict = customer_series.to_dict()
+        variant_meta: List[Tuple[str, str, str]] = []
+        variant_dicts: List[Dict[str, Any]] = []
 
         for col in inspect_cols:
             if col not in customer_series.index or col not in self.training_stats:
@@ -154,40 +165,39 @@ class ChurnPredictor:
 
             current_val = customer_series[col]
             baseline_val = self.training_stats[col]
-
-            # If customer already has the baseline value, delta is 0
             if str(current_val) == str(baseline_val):
                 continue
 
-            # Create counterfactual record
-            counterfactual = customer_series.to_dict()
+            counterfactual = dict(base_dict)
             counterfactual[col] = baseline_val
+            variant_meta.append((col, str(current_val), str(baseline_val)))
+            variant_dicts.append(counterfactual)
 
-            df_cf = pd.DataFrame([counterfactual])
-            df_cf_clean = clean_data(df_cf)
-            df_cf_feat = engineer_features(df_cf_clean)
-            cols_to_drop = [c for c in ["customerID", "Churn"] if c in df_cf_feat.columns]
-            X_cf = df_cf_feat.drop(columns=cols_to_drop)
+        return variant_meta, variant_dicts
 
-            try:
-                cf_prob = float(self.pipeline.predict_proba(X_cf)[0, 1])
-                # Delta > 0 means current customer value increased risk compared to baseline
-                delta = base_prob - cf_prob
-                contributions.append(
-                    {
-                        "feature": col,
-                        "value": round(delta, 4),
-                        "observed": str(current_val),
-                        "baseline": str(baseline_val),
-                    }
-                )
-            except Exception:
-                continue
+    def _format_driver_outputs(
+        self,
+        customer_series: pd.Series,
+        base_prob: float,
+        variant_meta: List[Tuple[str, str, str]],
+        cf_probs: np.ndarray,
+    ) -> Tuple[List[str], List[Dict[str, Any]], str]:
+        """Formats counterfactual deltas into top-3 driver strings, contributions, and action."""
+        contributions: List[Dict[str, Any]] = []
+        for (col, obs_str, base_str), cf_prob in zip(variant_meta, cf_probs):
+            delta = base_prob - float(cf_prob)
+            contributions.append(
+                {
+                    "feature": col,
+                    "value": round(delta, 4),
+                    "observed": obs_str,
+                    "baseline": base_str,
+                }
+            )
 
         # Sort by positive risk contribution (highest risk drivers first)
         contributions.sort(key=lambda x: x["value"], reverse=True)
 
-        # Build readable driver strings for top 3
         top_driver_strings: List[str] = []
         for item in contributions[:3]:
             pct = int(round(item["value"] * 100))
@@ -211,14 +221,30 @@ class ChurnPredictor:
                 label = f"{feat_name}: {obs_val} ({sign}{pct}%)"
             top_driver_strings.append(label)
 
-        # Fallback if few drivers were generated
         if not top_driver_strings:
             top_driver_strings.append("Standard tenure and service profile")
 
-        # Recommended action based on the top risk driver
         action = self._recommend_action(customer_series, contributions)
-
         return top_driver_strings, contributions, action
+
+    def _compute_customer_drivers(
+        self,
+        customer_series: pd.Series,
+        base_prob: float,
+    ) -> Tuple[List[str], List[Dict[str, Any]], str]:
+        """Computes top feature drivers using a single batched predict_proba call.
+
+        For each candidate feature differing from the training cohort baseline
+        (median for numeric, mode for categorical), replaces it in a single variant
+        DataFrame and calls predict_proba once.
+        """
+        variant_meta, variant_dicts = self._build_driver_variants(customer_series)
+        if variant_dicts:
+            cf_probs = self._score_dataframe(pd.DataFrame(variant_dicts))
+        else:
+            cf_probs = np.array([], dtype=float)
+
+        return self._format_driver_outputs(customer_series, base_prob, variant_meta, cf_probs)
 
     def _recommend_action(
         self,

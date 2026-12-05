@@ -1,7 +1,7 @@
 """Pydantic v2 schemas defining request and response contracts for the FastAPI backend."""
 
 from typing import Any, Dict, List, Optional, Union
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class HealthResponse(BaseModel):
@@ -94,12 +94,11 @@ class PredictResponse(BaseModel):
 
 
 class BatchPredictRowResult(BaseModel):
-    """Result for an individual row within a batch prediction."""
+    """Result for an individual row within a batch prediction (probability and risk band only)."""
 
     customer_id: Optional[str]
     churn_probability: float
     risk_band: str
-    top_drivers: List[str]
 
 
 class BatchRowError(BaseModel):
@@ -109,11 +108,34 @@ class BatchRowError(BaseModel):
     message: str
 
 
+class DriftFeatureItem(BaseModel):
+    """Population Stability Index drift entry for a single input feature."""
+
+    feature: str
+    type: str
+    psi: float
+    status: str
+
+
+class DataQualityReport(BaseModel):
+    """Upload schema quality and PSI drift diagnostics."""
+
+    rows: int
+    status: str
+    missing_columns: List[str]
+    null_counts: Dict[str, int]
+    out_of_range_counts: Dict[str, int]
+    unseen_categories: Dict[str, List[str]]
+    drift: List[DriftFeatureItem]
+    note: str
+
+
 class BatchPredictResponse(BaseModel):
     """Output contract for batch CSV upload prediction."""
 
     results: List[BatchPredictRowResult]
     errors: List[BatchRowError]
+    data_quality: DataQualityReport
 
 
 class ChartItem(BaseModel):
@@ -236,3 +258,128 @@ class FeatureImportanceItem(BaseModel):
 
     feature: str
     importance: float
+
+
+class LiftDecileItem(BaseModel):
+    """Single decile row for cumulative gain and lift analysis."""
+
+    decile: int
+    customers: int
+    churners: int
+    churn_rate: float
+    lift: float
+    cumulative_customers_pct: float
+    cumulative_churners_pct: float
+
+
+class LiftSummary(BaseModel):
+    """Top-20% targeting summary derived from the held-out test set."""
+
+    top20_capture_pct: float
+    top20_lift: float
+
+
+class LiftResponse(BaseModel):
+    """Response contract for GET /api/insights/lift."""
+
+    n_test: int
+    baseline_churn_rate: float
+    deciles: List[LiftDecileItem]
+    summary: LiftSummary
+
+
+class PlannerRequest(BaseModel):
+    """Input assumptions for retention ROI planning."""
+
+    budget: float = Field(default=5000.0, ge=0.0, description="Total retention budget ($)")
+    offer_cost: float = Field(default=50.0, gt=0.0, description="Offer cost per customer ($)")
+    offer_success_rate: float = Field(default=0.35, ge=0.0, le=1.0, description="Expected save rate (0 to 1)")
+    retained_months: int = Field(default=12, ge=1, le=60, description="Retained months per saved customer (1 to 60)")
+
+
+class PlannerVsRandom(BaseModel):
+    """Comparison against random outreach of the same contact count."""
+
+    expected_net_gain_random_same_count: float
+    roi_random: float
+
+
+class PlannerBacktest(BaseModel):
+    """Held-out test-set backtest using true churn labels."""
+
+    contacted: int
+    contact_fraction: float
+    spend: float
+    actual_churners_reached: int
+    expected_customers_saved: float
+    expected_revenue_saved: float
+    net_gain: float
+    roi: float
+
+
+class PlannerCustomerRow(BaseModel):
+    """Single selected customer row in the retention plan."""
+
+    id: str
+    probability: float
+    monthly_charges: float
+    expected_net: float
+
+
+class PlannerResponse(BaseModel):
+    """Output contract for POST /api/planner."""
+
+    contacted: int
+    spend: float
+    expected_customers_saved: float
+    expected_revenue_saved: float
+    expected_net_gain: float
+    roi: float
+    vs_random: PlannerVsRandom
+    backtest: PlannerBacktest
+    customers: List[PlannerCustomerRow]
+
+
+class WhatIfRequest(BaseModel):
+    """Input payload for counterfactual What-If risk simulation."""
+
+    customer_id: Optional[str] = Field(default=None, description="Existing customer ID from dataset")
+    attributes: Optional[CustomerInputSchema] = Field(default=None, description="Full customer attributes")
+    changes: Dict[str, Any] = Field(default_factory=dict, description="Field-to-value overrides")
+
+    @model_validator(mode="after")
+    def validate_source_present(self) -> "WhatIfRequest":
+        if not self.customer_id and self.attributes is None:
+            raise ValueError("Provide either 'customer_id' or 'attributes'.")
+        return self
+
+
+class WhatIfScore(BaseModel):
+    """Probability and risk band snapshot."""
+
+    probability: float
+    risk_band: str
+
+
+class WhatIfResponse(BaseModel):
+    """Output contract for POST /api/what-if."""
+
+    baseline: WhatIfScore
+    scenario: WhatIfScore
+    delta: float
+    applied_changes: Dict[str, Any]
+    warnings: List[str]
+
+
+class WhatIfScenarioItem(BaseModel):
+    """Predefined one-click What-If scenario."""
+
+    id: str
+    label: str
+    changes: Dict[str, Any]
+
+
+class WhatIfScenariosResponse(BaseModel):
+    """Output contract for GET /api/what-if/scenarios."""
+
+    scenarios: List[WhatIfScenarioItem]

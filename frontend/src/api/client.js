@@ -6,9 +6,32 @@
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
+const DEFAULT_TIMEOUT_MS = 15000;
+
 async function request(endpoint, options = {}) {
   const url = `${BASE_URL}${endpoint}`;
-  const response = await fetch(url, options);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  const { timeoutMs: _ignored, ...fetchOptions } = options;
+
+  let response;
+  try {
+    response = await fetch(url, { ...fetchOptions, signal: controller.signal });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      const timeoutErr = new Error(
+        `Request timed out after ${Math.round(timeoutMs / 1000)} seconds. Please retry.`
+      );
+      timeoutErr.status = 408;
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   if (!response.ok) {
     let errorData = null;
@@ -98,5 +121,73 @@ export const api = {
 
   getFeatureImportance() {
     return request('/api/feature-importance');
+  },
+
+  getLiftInsights() {
+    return request('/api/insights/lift');
+  },
+
+  runPlanner(params) {
+    return request('/api/planner', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+  },
+
+  async exportPlannerCsv(params) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${BASE_URL}/api/planner/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        let errorData = null;
+        try {
+          errorData = await response.json();
+        } catch {
+          errorData = { message: `Export failed with status ${response.status}` };
+        }
+        const err = new Error(errorData.message || errorData.detail || 'CSV export failed');
+        err.status = response.status;
+        err.data = errorData;
+        throw err;
+      }
+      return await response.text();
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        throw new Error('CSV export timed out after 15 seconds. Please retry.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  },
+
+  getWhatIfScenarios({ customerId, attributes } = {}) {
+    const params = new URLSearchParams();
+    if (customerId) {
+      params.append('customer_id', customerId);
+    } else if (attributes) {
+      ['Contract', 'InternetService', 'TechSupport', 'OnlineSecurity', 'PaymentMethod'].forEach((k) => {
+        if (attributes[k] !== undefined && attributes[k] !== null) {
+          params.append(k, String(attributes[k]));
+        }
+      });
+    }
+    const qs = params.toString();
+    return request(`/api/what-if/scenarios${qs ? `?${qs}` : ''}`);
+  },
+
+  simulateWhatIf(payload) {
+    return request('/api/what-if', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
   },
 };

@@ -21,7 +21,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     and caches results in memory. If no model exists, logs a clear warning
     and refuses to silently auto-train.
     """
-    setup_logging()
+    # Keep API logging to stdout only so request handling never writes to reports/.
+    setup_logging(enable_file_logging=False)
     logger.info("Initializing Customer Churn Prediction API...")
     initialize_app_state()
     yield

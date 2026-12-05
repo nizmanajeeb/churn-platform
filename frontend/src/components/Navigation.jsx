@@ -5,6 +5,7 @@ import {
   Users,
   Crosshair,
   Cpu,
+  Calculator,
   Search,
   Bell,
   Database,
@@ -124,6 +125,7 @@ export function Sidebar() {
     { to: '/', label: 'Overview', icon: LayoutDashboard },
     { to: '/customers', label: 'Customers', icon: Users },
     { to: '/predict', label: 'Predict', icon: Crosshair },
+    { to: '/planner', label: 'Planner', icon: Calculator },
     { to: '/models', label: 'Models', icon: Cpu },
   ];
 

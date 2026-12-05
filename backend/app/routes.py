@@ -3,11 +3,13 @@
 import io
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse
 
 from app.schemas import (
@@ -20,28 +22,46 @@ from app.schemas import (
     CustomerInputSchema,
     CustomerListItem,
     CustomerListResponse,
+    DataQualityReport,
     FeatureContribution,
     FeatureImportanceItem,
     HealthResponse,
     HistogramBin,
+    LiftResponse,
     ModelsResponse,
     ModelSummaryItem,
     MonthlyChargeBin,
     OverviewResponse,
+    PlannerRequest,
+    PlannerResponse,
     PredictResponse,
     ThresholdRequest,
     ThresholdResponse,
+    WhatIfRequest,
+    WhatIfResponse,
+    WhatIfScenariosResponse,
 )
 from churn.config import PipelineConfig, load_config
 from churn.data.cleaner import clean_data
 from churn.data.loader import load_data
-from churn.data.validator import validate_dataframe
+from churn.data.validator import validate_batch_rows, validate_dataframe
 from churn.exceptions import ModelNotFoundError
 from churn.features.engineering import engineer_features
-from churn.models.evaluator import evaluate_threshold
+from churn.models.evaluator import (
+    compute_lift_and_gain,
+    evaluate_threshold,
+    verify_test_metrics_match,
+)
 from churn.models.predictor import ChurnPredictor
+from churn.models.trainer import split_train_test
+from churn.services.data_quality import build_data_quality_report
+from churn.services.planner import build_retention_plan
+from churn.services.what_if import get_applicable_scenarios, run_what_if_simulation
 
 logger = logging.getLogger("churn.api.routes")
+
+MAX_BATCH_FILE_BYTES = 10 * 1024 * 1024  # 10 MB limit
+MAX_BATCH_ROWS = 5000
 
 router = APIRouter(prefix="/api")
 
@@ -54,6 +74,9 @@ class State:
     customer_cache: List[Dict[str, Any]] = []
     customer_lookup: Dict[str, Dict[str, Any]] = {}
     watchlist_set: Set[str] = set()
+    train_raw_df: Optional[pd.DataFrame] = None
+    train_df: Optional[pd.DataFrame] = None
+    test_df: Optional[pd.DataFrame] = None
     test_y_true: Optional[np.ndarray] = None
     test_y_prob: Optional[np.ndarray] = None
 
@@ -171,15 +194,33 @@ def initialize_app_state(config_path: Optional[str] = None) -> None:
     state.customer_lookup = lookup
     logger.info(f"Cached {len(state.customer_cache)} customer scores.")
 
-    # Cache test set evaluation vectors for fast threshold tuning
+    # Cache exact train/test split (shared across threshold tuning, lift, planner backtest, and drift)
     if "Churn" in df_raw.columns:
-        from sklearn.model_selection import train_test_split
-        y = (df_raw["Churn"] == "Yes").astype(int).values
-        _, X_test_df, _, y_test_arr = train_test_split(
-            X, y, test_size=state.config.split.test_size, random_state=state.config.split.seed, stratify=y
+        X_train_df, X_test_df, _, y_test_arr = split_train_test(
+            df_feat,
+            test_size=state.config.split.test_size,
+            seed=state.config.split.seed,
         )
+        state.train_raw_df = df_raw.loc[X_train_df.index].copy()
+        state.train_df = X_train_df
+        state.test_df = X_test_df
         state.test_y_true = y_test_arr
         state.test_y_prob = state.predictor.pipeline.predict_proba(X_test_df)[:, 1]
+
+        # Sanity check against reports/metrics.json when running on real data
+        metrics_path = state.config.paths.metrics_path
+        if state.predictor.data_source == "real" and metrics_path.exists():
+            with open(metrics_path, "r", encoding="utf-8") as mf:
+                metrics_data = json.load(mf)
+            active_test = metrics_data.get("test_results", {}).get(state.predictor.active_model, {})
+            if "roc_auc" in active_test and "pr_auc" in active_test:
+                verify_test_metrics_match(
+                    state.test_y_true,
+                    state.test_y_prob,
+                    expected_roc_auc=float(active_test["roc_auc"]),
+                    expected_pr_auc=float(active_test["pr_auc"]),
+                    tolerance=1e-4,
+                )
 
 
 def get_predictor_or_fail() -> ChurnPredictor:
@@ -194,8 +235,8 @@ def get_predictor_or_fail() -> ChurnPredictor:
 # ---------------------------------------------------------------------------
 
 @router.get("/health", response_model=HealthResponse)
-def get_health() -> HealthResponse:
-    """Health status and service availability."""
+async def get_health() -> HealthResponse:
+    """Health status and service availability (instant, independent of scoring)."""
     return HealthResponse(status="ok", version="1.0.0")
 
 
@@ -406,6 +447,7 @@ def remove_from_watchlist(customer_id: str) -> Dict[str, Any]:
 @router.post("/predict", response_model=PredictResponse)
 def predict_single_customer(payload: CustomerInputSchema) -> PredictResponse:
     """Scores an individual customer record with validated inputs and explanation drivers."""
+    start_time = time.perf_counter()
     predictor = get_predictor_or_fail()
 
     raw_dict = payload.model_dump()
@@ -416,6 +458,9 @@ def predict_single_customer(payload: CustomerInputSchema) -> PredictResponse:
         for c in result.get("contributions", [])
     ]
 
+    elapsed = time.perf_counter() - start_time
+    logger.info(f"POST /api/predict scored 1 row in {elapsed:.3f}s")
+
     return PredictResponse(
         churn_probability=result["churn_probability"],
         risk_band=result["risk_band"],
@@ -425,17 +470,83 @@ def predict_single_customer(payload: CustomerInputSchema) -> PredictResponse:
     )
 
 
+def _score_batch_dataframe(
+    df_batch: pd.DataFrame,
+    predictor: ChurnPredictor,
+) -> BatchPredictResponse:
+    """Runs vectorized validation and single-pass batch scoring on an uploaded DataFrame."""
+    start_time = time.perf_counter()
+
+    valid_df, valid_row_numbers, raw_errors = validate_batch_rows(df_batch)
+    errors = [BatchRowError(row=e["row"], message=e["message"]) for e in raw_errors]
+
+    results: List[BatchPredictRowResult] = []
+    if not valid_df.empty:
+        scored_df = predictor.predict_batch(valid_df)
+
+        # Keep customerID in output when present, falling back to Row-{n} when missing/blank
+        if "customerID" in scored_df.columns:
+            raw_cids = scored_df["customerID"].tolist()
+            customer_ids = [
+                f"Row-{row_num}" if (pd.isna(cid) or str(cid).strip() == "") else str(cid).strip()
+                for row_num, cid in zip(valid_row_numbers, raw_cids)
+            ]
+        else:
+            customer_ids = [f"Row-{row_num}" for row_num in valid_row_numbers]
+
+        probs = scored_df["churn_probability"].tolist()
+        bands = scored_df["risk_band"].tolist()
+        results = [
+            BatchPredictRowResult(
+                customer_id=cid,
+                churn_probability=float(prob),
+                risk_band=str(band),
+            )
+            for cid, prob, band in zip(customer_ids, probs, bands)
+        ]
+
+    # Compute data quality and PSI drift report defensively so upload never fails on reporting
+    try:
+        dq_dict = build_data_quality_report(
+            df_raw_upload=df_batch,
+            valid_df=valid_df,
+            ref_raw_train=state.train_raw_df,
+            ref_clean_train=state.train_df,
+        )
+        data_quality = DataQualityReport(**dq_dict)
+    except Exception as dq_err:
+        logger.warning(f"Data quality report generation fell back due to error: {dq_err}")
+        data_quality = DataQualityReport(
+            rows=len(df_batch),
+            status="warning",
+            missing_columns=[],
+            null_counts={},
+            out_of_range_counts={},
+            unseen_categories={},
+            drift=[],
+            note="Data quality report encountered an unexpected error; scoring proceeded normally.",
+        )
+
+    elapsed = time.perf_counter() - start_time
+    logger.info(
+        f"POST /api/predict/batch processed {len(df_batch)} rows "
+        f"({len(results)} valid, {len(errors)} errors, dq={data_quality.status}) in {elapsed:.3f}s"
+    )
+    return BatchPredictResponse(results=results, errors=errors, data_quality=data_quality)
+
+
 @router.post("/predict/batch", response_model=BatchPredictResponse)
 async def predict_batch_csv(file: UploadFile = File(...)) -> BatchPredictResponse:
     """Processes multipart CSV file for batch predictions.
 
-    Validates each row individually; reports errors for bad rows while still
-    scoring and returning predictions for all valid rows.
+    Validates all rows using vectorized column masks, reports bad rows with
+    1-based row numbers, and runs cleaning, feature engineering, and predict_proba
+    once on the full DataFrame of valid rows.
     """
     predictor = get_predictor_or_fail()
 
     content = await file.read()
-    if len(content) > 10 * 1024 * 1024:  # 10 MB limit
+    if len(content) > MAX_BATCH_FILE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Uploaded CSV exceeds the 10MB size limit.",
@@ -449,35 +560,17 @@ async def predict_batch_csv(file: UploadFile = File(...)) -> BatchPredictRespons
             detail=f"Unable to parse CSV file: {e}",
         )
 
-    results: List[BatchPredictRowResult] = []
-    errors: List[BatchRowError] = []
+    if len(df_batch) > MAX_BATCH_ROWS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Batch upload contains {len(df_batch):,} rows, exceeding the maximum "
+                f"limit of {MAX_BATCH_ROWS:,} rows per file."
+            ),
+        )
 
-    for idx, row in df_batch.iterrows():
-        row_num = int(idx) + 1  # 1-indexed for user readability
-        row_dict = row.to_dict()
-
-        # Handle NaN values in customerID or blanks
-        cid = str(row_dict.get("customerID", f"Row-{row_num}"))
-        if pd.isna(row_dict.get("customerID")):
-            cid = f"Row-{row_num}"
-
-        try:
-            # Validate row schema
-            validated = CustomerInputSchema(**row_dict)
-            pred = predictor.predict_single(validated.model_dump())
-
-            results.append(
-                BatchPredictRowResult(
-                    customer_id=cid,
-                    churn_probability=pred["churn_probability"],
-                    risk_band=pred["risk_band"],
-                    top_drivers=pred["top_drivers"],
-                )
-            )
-        except Exception as e:
-            errors.append(BatchRowError(row=row_num, message=str(e)))
-
-    return BatchPredictResponse(results=results, errors=errors)
+    # Offload CPU-bound DataFrame scoring from the async event loop so /api/health stays instant
+    return await run_in_threadpool(_score_batch_dataframe, df_batch, predictor)
 
 
 @router.get("/predict/batch/template")
@@ -592,3 +685,120 @@ def get_feature_importance() -> List[FeatureImportanceItem]:
         FeatureImportanceItem(feature=item["feature"], importance=item["importance"])
         for item in raw_items
     ]
+
+
+@router.get("/insights/lift", response_model=LiftResponse)
+def get_lift_insights() -> LiftResponse:
+    """Returns decile lift and cumulative gain computed exclusively on the held-out test set."""
+    get_predictor_or_fail()
+
+    if state.test_y_true is None or state.test_y_prob is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Held-out test set evaluation vectors are not loaded in cache.",
+        )
+
+    lift_payload = compute_lift_and_gain(state.test_y_true, state.test_y_prob)
+    return LiftResponse(**lift_payload)
+
+
+def _run_retention_plan(payload: PlannerRequest) -> Dict[str, Any]:
+    """Shared helper building a retention plan for /api/planner and /api/planner/export."""
+    get_predictor_or_fail()
+
+    test_mc = (
+        state.test_df["MonthlyCharges"].tolist()
+        if state.test_df is not None and "MonthlyCharges" in state.test_df.columns
+        else None
+    )
+    return build_retention_plan(
+        customers=state.customer_cache,
+        budget=payload.budget,
+        offer_cost=payload.offer_cost,
+        offer_success_rate=payload.offer_success_rate,
+        retained_months=payload.retained_months,
+        test_probabilities=state.test_y_prob.tolist() if state.test_y_prob is not None else None,
+        test_monthly_charges=test_mc,
+        test_y_true=state.test_y_true.tolist() if state.test_y_true is not None else None,
+    )
+
+
+@router.post("/planner", response_model=PlannerResponse)
+def compute_retention_plan(payload: PlannerRequest) -> PlannerResponse:
+    """Ranks customers by expected net gain under budget and evaluates held-out backtest."""
+    plan = _run_retention_plan(payload)
+    plan.pop("all_selected_customers", None)
+    return PlannerResponse(**plan)
+
+
+@router.post("/planner/export")
+def export_retention_plan_csv(payload: PlannerRequest) -> PlainTextResponse:
+    """Exports ALL selected customers in the retention plan as a downloadable CSV."""
+    plan = _run_retention_plan(payload)
+    selected_rows = plan.get("all_selected_customers", [])
+
+    lines = ["id,probability,monthly_charges,expected_net"]
+    for row in selected_rows:
+        lines.append(
+            f"{row['id']},{row['probability']},{row['monthly_charges']},{row['expected_net']}"
+        )
+    csv_content = "\n".join(lines) + "\n"
+
+    return PlainTextResponse(
+        content=csv_content,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="retention_plan_customers.csv"'},
+    )
+
+
+@router.post("/what-if", response_model=WhatIfResponse)
+def simulate_what_if(payload: WhatIfRequest) -> WhatIfResponse:
+    """Simulates how changing customer attributes shifts predicted churn risk."""
+    predictor = get_predictor_or_fail()
+
+    if payload.customer_id:
+        if payload.customer_id not in state.customer_lookup:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Customer '{payload.customer_id}' not found.",
+            )
+        base_attrs = dict(state.customer_lookup[payload.customer_id]["raw_attributes"])
+    else:
+        assert payload.attributes is not None
+        base_attrs = payload.attributes.model_dump()
+
+    result = run_what_if_simulation(predictor, base_attrs, payload.changes)
+    return WhatIfResponse(**result)
+
+
+@router.get("/what-if/scenarios", response_model=WhatIfScenariosResponse)
+def get_what_if_scenarios(
+    customer_id: Optional[str] = Query(None, description="Optional customer ID to filter applicable scenarios"),
+    Contract: Optional[str] = Query(None),
+    InternetService: Optional[str] = Query(None),
+    TechSupport: Optional[str] = Query(None),
+    OnlineSecurity: Optional[str] = Query(None),
+    PaymentMethod: Optional[str] = Query(None),
+) -> WhatIfScenariosResponse:
+    """Returns predefined one-click What-If scenarios filtered to applicable ones."""
+    get_predictor_or_fail()
+
+    attrs: Optional[Dict[str, Any]] = None
+    if customer_id:
+        if customer_id not in state.customer_lookup:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Customer '{customer_id}' not found.",
+            )
+        attrs = dict(state.customer_lookup[customer_id]["raw_attributes"])
+    elif any(v is not None for v in [Contract, InternetService, TechSupport, OnlineSecurity, PaymentMethod]):
+        attrs = {
+            "Contract": Contract or "",
+            "InternetService": InternetService or "",
+            "TechSupport": TechSupport or "",
+            "OnlineSecurity": OnlineSecurity or "",
+            "PaymentMethod": PaymentMethod or "",
+        }
+
+    scenarios = get_applicable_scenarios(attrs)
+    return WhatIfScenariosResponse(scenarios=scenarios)

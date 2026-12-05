@@ -1,7 +1,8 @@
 """Data schema and value validator raising DataValidationError with all detected issues."""
 
 import logging
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
+import numpy as np
 import pandas as pd
 
 from churn.exceptions import DataValidationError
@@ -156,3 +157,95 @@ def validate_dataframe(
         raise DataValidationError(errors)
 
     logger.info("Data validation passed successfully.")
+
+
+def validate_batch_rows(
+    df: pd.DataFrame,
+) -> Tuple[pd.DataFrame, List[int], List[Dict[str, Any]]]:
+    """Performs vectorized row-level validation on an uploaded batch DataFrame.
+
+    Uses column-wise boolean masks instead of per-row loops so 5,000+ rows
+    validate in milliseconds. Only failing row indices are inspected to build
+    human-readable error messages. Ignores 'Churn' and 'customerID' as model inputs.
+
+    Args:
+        df: Raw batch DataFrame parsed from CSV.
+
+    Returns:
+        Tuple[valid_df, valid_row_numbers, row_errors]:
+            - valid_df: Copy of rows that passed all schema and range checks.
+            - valid_row_numbers: 1-based CSV row numbers corresponding to valid_df.
+            - row_errors: List of {"row": int, "message": str} dicts for bad rows.
+    """
+    n_rows = len(df)
+    missing_cols = [col for col in REQUIRED_FEATURE_COLUMNS if col not in df.columns]
+    if missing_cols:
+        msg = f"Missing required column(s): {', '.join(missing_cols)}"
+        if n_rows == 0:
+            return df.iloc[0:0].copy(), [], [{"row": 0, "message": msg}]
+        row_errors = [{"row": i + 1, "message": msg} for i in range(n_rows)]
+        return df.iloc[0:0].copy(), [], row_errors
+
+    if n_rows == 0:
+        return df.copy(), [], []
+
+    # Collect (boolean_mask, error_description) for each vectorized column check
+    checks: List[Tuple[np.ndarray, str]] = []
+
+    for col, allowed_vals in ALLOWED_CATEGORICAL_VALUES.items():
+        series = df[col]
+        stripped = series.astype(str).str.strip()
+        if col == "SeniorCitizen":
+            # Accept 0/1 whether parsed as int, float (when column has NaNs), or string
+            invalid = (series.isna() | ~stripped.isin({"0", "1", "0.0", "1.0"})).to_numpy()
+            checks.append((invalid, "SeniorCitizen must be 0 or 1"))
+        else:
+            allowed_str = {str(v) for v in allowed_vals}
+            invalid = (series.isna() | ~stripped.isin(allowed_str)).to_numpy()
+            checks.append((invalid, f"{col} must be one of {sorted(list(allowed_str))}"))
+
+    # Numeric checks: tenure (int 0..72), MonthlyCharges (float 0..200), TotalCharges (blank or >= 0)
+    tenure_num = pd.to_numeric(df["tenure"], errors="coerce")
+    tenure_bad = (
+        df["tenure"].isna()
+        | tenure_num.isna()
+        | ~np.isfinite(tenure_num.fillna(0))
+        | (tenure_num < 0)
+        | (tenure_num > 72)
+        | (tenure_num % 1 != 0)
+    ).to_numpy()
+    checks.append((tenure_bad, "tenure must be an integer between 0 and 72"))
+
+    mc_num = pd.to_numeric(df["MonthlyCharges"], errors="coerce")
+    mc_bad = (
+        df["MonthlyCharges"].isna()
+        | mc_num.isna()
+        | ~np.isfinite(mc_num.fillna(0))
+        | (mc_num < 0.0)
+        | (mc_num > 200.0)
+    ).to_numpy()
+    checks.append((mc_bad, "MonthlyCharges must be a number between 0 and 200"))
+
+    tc_str = df["TotalCharges"].fillna("").astype(str).str.strip()
+    tc_non_blank = tc_str != ""
+    tc_num = pd.to_numeric(tc_str, errors="coerce")
+    tc_bad = (
+        tc_non_blank & (tc_num.isna() | ~np.isfinite(tc_num.fillna(0)) | (tc_num < 0.0))
+    ).to_numpy()
+    checks.append((tc_bad, "TotalCharges must be blank or a non-negative number"))
+
+    # Combine all column masks into a single per-row bad mask
+    bad_mask = np.zeros(n_rows, dtype=bool)
+    for mask, _ in checks:
+        bad_mask |= mask
+
+    bad_indices = np.flatnonzero(bad_mask)
+    row_errors: List[Dict[str, Any]] = []
+    for idx in bad_indices:
+        row_msgs = [msg for mask, msg in checks if mask[idx]]
+        row_errors.append({"row": int(idx) + 1, "message": "; ".join(row_msgs)})
+
+    valid_mask = ~bad_mask
+    valid_df = df.loc[valid_mask].copy()
+    valid_row_numbers = (np.flatnonzero(valid_mask) + 1).tolist()
+    return valid_df, valid_row_numbers, row_errors

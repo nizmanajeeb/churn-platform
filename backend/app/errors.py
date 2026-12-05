@@ -12,6 +12,7 @@ from churn.exceptions import (
     ModelNotFoundError,
     PredictionInputError,
 )
+from churn.services.what_if import WhatIfValidationError
 
 logger = logging.getLogger("churn.api.errors")
 
@@ -77,6 +78,19 @@ def register_exception_handlers(app: FastAPI) -> None:
             content={
                 "error": "PredictionInputError",
                 "message": exc.message,
+            },
+        )
+
+    @app.exception_handler(WhatIfValidationError)
+    async def what_if_validation_handler(request: Request, exc: WhatIfValidationError) -> JSONResponse:
+        """Handles What-If domain and cross-field consistency errors as HTTP 422."""
+        logger.warning(f"What-If validation failed on {request.url.path}: {exc.errors}")
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={
+                "error": "Unprocessable Entity",
+                "message": str(exc),
+                "errors": exc.errors,
             },
         )
 

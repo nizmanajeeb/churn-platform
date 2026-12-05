@@ -4,8 +4,6 @@ import logging
 from typing import Tuple
 import pandas as pd
 
-from churn.utils.decorators import timed
-
 logger = logging.getLogger("churn.cleaner")
 
 # Service columns where 'No internet service' is normalized to 'No'
@@ -19,8 +17,7 @@ INTERNET_ADDON_COLUMNS = [
 ]
 
 
-@timed
-def clean_data(df: pd.DataFrame) -> pd.DataFrame:
+def clean_data(df: pd.DataFrame, drop_duplicates: bool = True) -> pd.DataFrame:
     """Cleans and standardizes the customer churn dataset.
 
     Key cleaning decisions:
@@ -28,7 +25,7 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
        These represent brand-new customers who enrolled recently and have not completed
        their first monthly billing cycle. Therefore, their accumulated billed charges to date
        are legitimately 0.0, avoiding arbitrary deletion or mean-imputation leakage.
-    2. Duplicates: Removes any duplicate records.
+    2. Duplicates: Removes any duplicate records when `drop_duplicates=True`.
     3. Normalization: Replaces 'No internet service' and 'No phone service' with 'No'.
        This eliminates redundant levels since InternetService and PhoneService already
        capture service availability.
@@ -38,21 +35,24 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
 
     Args:
         df: Raw input DataFrame.
+        drop_duplicates: Whether to drop duplicate rows. Set to False during batch
+            inference so valid input rows stay aligned 1-to-1 with output scores.
 
     Returns:
         pd.DataFrame: Cleaned DataFrame.
     """
     df_clean = df.copy()
 
-    # 1. Drop duplicates
-    initial_len = len(df_clean)
-    if "customerID" in df_clean.columns:
-        df_clean = df_clean.drop_duplicates(subset=["customerID"])
-    else:
-        df_clean = df_clean.drop_duplicates()
-    dropped_dupes = initial_len - len(df_clean)
-    if dropped_dupes > 0:
-        logger.info(f"Dropped {dropped_dupes} duplicate rows.")
+    # 1. Drop duplicates when requested (disabled for batch scoring to keep row alignment)
+    if drop_duplicates:
+        initial_len = len(df_clean)
+        if "customerID" in df_clean.columns:
+            df_clean = df_clean.drop_duplicates(subset=["customerID"])
+        else:
+            df_clean = df_clean.drop_duplicates()
+        dropped_dupes = initial_len - len(df_clean)
+        if dropped_dupes > 0:
+            logger.debug(f"Dropped {dropped_dupes} duplicate rows.")
 
     # 2. TotalCharges: convert to numeric and impute blank tenure-0 entries with 0.0
     if "TotalCharges" in df_clean.columns:
@@ -60,7 +60,7 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
         df_clean["TotalCharges"] = pd.to_numeric(df_clean["TotalCharges"].astype(str).str.strip(), errors="coerce")
         imputed_count = df_clean["TotalCharges"].isna().sum()
         if imputed_count > 0:
-            logger.info(
+            logger.debug(
                 f"Imputing {imputed_count} missing/blank TotalCharges with 0.0 "
                 "(all belong to newly enrolled tenure-0 customers without a completed billing cycle)."
             )

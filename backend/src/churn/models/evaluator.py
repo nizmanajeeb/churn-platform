@@ -189,3 +189,115 @@ def tune_threshold(
         f"(Recall: {best_metrics['recall']:.2%}, Precision: {best_metrics['precision']:.2%})"
     )
     return round(best_threshold, 3), best_metrics
+
+
+def verify_test_metrics_match(
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    expected_roc_auc: float,
+    expected_pr_auc: float,
+    tolerance: float = 1e-4,
+) -> Tuple[float, float]:
+    """Recomputes ROC-AUC and PR-AUC on held-out test scores and asserts match.
+
+    Ensures the split function and saved model reproduce the exact benchmarks
+    stored in reports/metrics.json before serving lift or backtest insights.
+
+    Args:
+        y_true: Ground truth binary test labels.
+        y_prob: Predicted positive probabilities on the test set.
+        expected_roc_auc: Reported ROC-AUC from metrics.json.
+        expected_pr_auc: Reported PR-AUC from metrics.json.
+        tolerance: Maximum allowed absolute difference.
+
+    Returns:
+        Tuple[float, float]: (recomputed_roc_auc, recomputed_pr_auc).
+
+    Raises:
+        ValueError: If either metric differs by more than tolerance.
+    """
+    roc = float(roc_auc_score(y_true, y_prob))
+    pr = float(average_precision_score(y_true, y_prob))
+
+    if abs(roc - expected_roc_auc) > tolerance or abs(pr - expected_pr_auc) > tolerance:
+        raise ValueError(
+            f"Test metric mismatch! Recomputed ROC-AUC={roc:.6f} (expected {expected_roc_auc:.6f}), "
+            f"PR-AUC={pr:.6f} (expected {expected_pr_auc:.6f}) exceeds tolerance {tolerance}."
+        )
+    return roc, pr
+
+
+def compute_lift_and_gain(
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    n_deciles: int = 10,
+) -> Dict[str, Any]:
+    """Computes decile lift and cumulative gain on the held-out test set.
+
+    Customers are sorted descending by predicted churn probability (Decile 1 =
+    highest predicted risk) and partitioned into 10 near-equal deciles.
+
+    Args:
+        y_true: Held-out test set ground truth labels (0 or 1).
+        y_prob: Held-out test set predicted churn probabilities.
+        n_deciles: Number of quantiles (default 10 for deciles).
+
+    Returns:
+        Dict matching the /api/insights/lift response schema.
+    """
+    y_true_arr = np.asarray(y_true, dtype=int)
+    y_prob_arr = np.asarray(y_prob, dtype=float)
+    n_test = len(y_true_arr)
+    total_churners = int(y_true_arr.sum())
+    baseline_rate = float(total_churners / n_test) if n_test > 0 else 0.0
+
+    # Sort descending by risk probability with deterministic mergesort
+    order = np.argsort(-y_prob_arr, kind="mergesort")
+    chunks = np.array_split(order, n_deciles)
+
+    deciles: List[Dict[str, Any]] = []
+    cum_customers = 0
+    cum_churners = 0
+    top20_customers = 0
+    top20_churners = 0
+
+    for idx, chunk in enumerate(chunks, start=1):
+        customers = int(len(chunk))
+        churners = int(y_true_arr[chunk].sum()) if customers > 0 else 0
+        churn_rate = (churners / customers) if customers > 0 else 0.0
+        lift = (churn_rate / baseline_rate) if baseline_rate > 0 else 0.0
+
+        cum_customers += customers
+        cum_churners += churners
+        if idx <= 2:
+            top20_customers += customers
+            top20_churners += churners
+
+        cum_customers_pct = (cum_customers / n_test * 100.0) if n_test > 0 else 0.0
+        cum_churners_pct = (cum_churners / total_churners * 100.0) if total_churners > 0 else 0.0
+
+        deciles.append(
+            {
+                "decile": idx,
+                "customers": customers,
+                "churners": churners,
+                "churn_rate": round(churn_rate, 4),
+                "lift": round(lift, 4),
+                "cumulative_customers_pct": round(cum_customers_pct, 2),
+                "cumulative_churners_pct": round(cum_churners_pct, 2),
+            }
+        )
+
+    top20_capture_pct = round((top20_churners / total_churners * 100.0), 2) if total_churners > 0 else 0.0
+    top20_rate = (top20_churners / top20_customers) if top20_customers > 0 else 0.0
+    top20_lift = round((top20_rate / baseline_rate), 2) if baseline_rate > 0 else 0.0
+
+    return {
+        "n_test": n_test,
+        "baseline_churn_rate": round(baseline_rate, 4),
+        "deciles": deciles,
+        "summary": {
+            "top20_capture_pct": top20_capture_pct,
+            "top20_lift": top20_lift,
+        },
+    }

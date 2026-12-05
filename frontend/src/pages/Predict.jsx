@@ -11,6 +11,7 @@ import {
 import { api } from '../api/client';
 import { BorderedPanel, OrangeButton, RiskBadge } from '../components/BaseComponents';
 import { TabPills, FileDropzone, DataTable, ErrorState } from '../components/UIUtilities';
+import { WhatIfPanel } from '../components/WhatIfPanel';
 
 const DEFAULT_CUSTOMER = {
   gender: 'Female',
@@ -62,8 +63,7 @@ export function Predict() {
     }
   };
 
-  const handleSingleSubmit = async (e) => {
-    e.preventDefault();
+  const runSinglePrediction = async () => {
     setLoadingSingle(true);
     setFieldErrors({});
     setGlobalError(null);
@@ -93,6 +93,11 @@ export function Predict() {
     }
   };
 
+  const handleSingleSubmit = async (e) => {
+    e.preventDefault();
+    await runSinglePrediction();
+  };
+
   const handleBatchUpload = async () => {
     if (!selectedFile) return;
     setLoadingBatch(true);
@@ -111,9 +116,9 @@ export function Predict() {
 
   const handleDownloadResultsCsv = () => {
     if (!batchResult || !batchResult.results.length) return;
-    const header = 'customerID,churn_probability,risk_band,top_drivers\n';
+    const header = 'customerID,churn_probability,risk_band\n';
     const rows = batchResult.results.map((r) =>
-      `"${r.customer_id}","${r.churn_probability}","${r.risk_band}","${(r.top_drivers || []).join('; ')}"`
+      `"${r.customer_id}","${r.churn_probability}","${r.risk_band}"`
     );
     const blob = new Blob([header + rows.join('\n')], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
@@ -151,7 +156,7 @@ export function Predict() {
           <BorderedPanel title="CUSTOMER ATTRIBUTES INPUT">
             {globalError && (
               <div style={{ marginBottom: '16px' }}>
-                <ErrorState error={globalError} />
+                <ErrorState error={globalError} retry={runSinglePrediction} />
               </div>
             )}
 
@@ -402,6 +407,11 @@ export function Predict() {
               </div>
             )}
           </div>
+
+          {/* What-If Panel for single-customer form */}
+          <div style={{ gridColumn: '1 / -1' }}>
+            <WhatIfPanel baseAttributes={formData} />
+          </div>
         </div>
       )}
 
@@ -447,7 +457,7 @@ export function Predict() {
           </div>
 
           {/* Batch Error State */}
-          {batchError && <ErrorState error={batchError} />}
+          {batchError && <ErrorState error={batchError} retry={handleBatchUpload} />}
 
           {/* Batch Results Output */}
           {batchResult && (
@@ -477,6 +487,142 @@ export function Predict() {
                 </OrangeButton>
               </div>
 
+              {/* Data Quality & PSI Drift Panel */}
+              {batchResult.data_quality && (() => {
+                const dq = batchResult.data_quality;
+                const statusBadgeStyle =
+                  dq.status === 'alert'
+                    ? { background: 'var(--accent-orange)', color: 'var(--ink)' }
+                    : dq.status === 'warning'
+                    ? { background: 'var(--accent-yellow)', color: 'var(--ink)' }
+                    : { background: 'var(--surface-card)', color: 'var(--ink)' };
+
+                const hasIssues =
+                  dq.missing_columns.length > 0 ||
+                  Object.keys(dq.null_counts).length > 0 ||
+                  Object.keys(dq.out_of_range_counts).length > 0 ||
+                  Object.keys(dq.unseen_categories).length > 0;
+
+                return (
+                  <BorderedPanel
+                    title="DATA QUALITY & DRIFT REPORT"
+                    subtitle={`Uploaded rows: ${dq.rows.toLocaleString()} — ${dq.note}`}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+                      <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                        PSI (Population Stability Index) measures how much each upload feature&apos;s distribution shifted from training data (&lt; 0.10 stable, 0.10–0.25 moderate, &gt; 0.25 significant).
+                      </div>
+                      <span className="badge" style={statusBadgeStyle}>
+                        STATUS: {dq.status.toUpperCase()}
+                      </span>
+                    </div>
+
+                    {/* Plain-language issues summary */}
+                    {hasIssues ? (
+                      <div
+                        style={{
+                          background: '#FFF1EA',
+                          border: '2px solid var(--accent-orange)',
+                          padding: '10px 12px',
+                          marginBottom: '12px',
+                          fontSize: '12px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '4px',
+                        }}
+                      >
+                        {dq.missing_columns.length > 0 && (
+                          <div>
+                            <strong>Missing required columns:</strong> {dq.missing_columns.join(', ')}
+                          </div>
+                        )}
+                        {Object.keys(dq.null_counts).length > 0 && (
+                          <div>
+                            <strong>Null / missing values found:</strong>{' '}
+                            {Object.entries(dq.null_counts)
+                              .map(([col, cnt]) => `${col} (${cnt})`)
+                              .join(', ')}
+                          </div>
+                        )}
+                        {Object.keys(dq.out_of_range_counts).length > 0 && (
+                          <div>
+                            <strong>Out-of-range or unparseable numbers:</strong>{' '}
+                            {Object.entries(dq.out_of_range_counts)
+                              .map(([col, cnt]) => `${col} (${cnt})`)
+                              .join(', ')}
+                          </div>
+                        )}
+                        {Object.keys(dq.unseen_categories).length > 0 && (
+                          <div>
+                            <strong>Unseen category values:</strong>{' '}
+                            {Object.entries(dq.unseen_categories)
+                              .map(([col, vals]) => `${col}: [${vals.join(', ')}]`)
+                              .join('; ')}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          background: 'var(--surface-card)',
+                          border: '1.5px solid var(--ink)',
+                          padding: '8px 12px',
+                          marginBottom: '12px',
+                          fontSize: '12px',
+                        }}
+                      >
+                        No missing columns, null values, out-of-range numbers, or unseen categories detected.
+                      </div>
+                    )}
+
+                    {/* Drift table */}
+                    {dq.drift && dq.drift.length > 0 && (
+                      <div className="table-container" style={{ maxHeight: '260px', overflowY: 'auto' }}>
+                        <table className="neo-table">
+                          <thead>
+                            <tr>
+                              <th>Feature</th>
+                              <th>Type</th>
+                              <th>PSI</th>
+                              <th>Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {dq.drift.map((d) => {
+                              const rowBg =
+                                d.status === 'significant'
+                                  ? '#FFF1EA'
+                                  : d.status === 'moderate'
+                                  ? '#FFF9DB'
+                                  : 'transparent';
+                              const badgeBg =
+                                d.status === 'significant'
+                                  ? 'var(--accent-orange)'
+                                  : d.status === 'moderate'
+                                  ? 'var(--accent-yellow)'
+                                  : 'var(--surface)';
+
+                              return (
+                                <tr key={d.feature} style={{ background: rowBg }}>
+                                  <td><strong>{d.feature}</strong></td>
+                                  <td><span className="label-mono">{d.type}</span></td>
+                                  <td>{d.psi.toFixed(4)}</td>
+                                  <td>
+                                    <span className="badge" style={{ background: badgeBg, fontSize: '10px', padding: '1px 6px' }}>
+                                      {d.status.toUpperCase()}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </BorderedPanel>
+                );
+              })()}
+
               {/* Per-row errors callout if any */}
               {batchResult.errors.length > 0 && (
                 <div style={{ background: '#FFF1EA', border: '2px solid var(--accent-orange)', padding: '12px' }}>
@@ -494,7 +640,7 @@ export function Predict() {
               )}
 
               {/* Results Table */}
-              <BorderedPanel title="BATCH SCORING OUTPUT" subtitle="Individual risk probabilities and driver signals">
+              <BorderedPanel title="BATCH SCORING OUTPUT" subtitle="Customer risk probabilities and bands">
                 <DataTable
                   columns={[
                     { header: 'Customer ID', accessor: 'customer_id' },
@@ -505,10 +651,6 @@ export function Predict() {
                     {
                       header: 'Churn Probability',
                       render: (r) => `${(r.churn_probability * 100).toFixed(1)}%`,
-                    },
-                    {
-                      header: 'Top Drivers',
-                      render: (r) => (r.top_drivers || []).join('; '),
                     },
                   ]}
                   data={batchResult.results}

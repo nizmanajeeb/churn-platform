@@ -118,4 +118,68 @@ This document records the foundational technical and design decisions made throu
 - **Why:** Delivers intuitive model explainability by showing how specific attributes shifted the customer's churn risk relative to the cohort baseline without requiring black-box SHAP graphs.
 - **Alternative considered:** Opaque force-directed plots or SHAP summary waterfalls.
 
+---
+
+## Stage 0 (Hardening): Speed, Vectorized Validation, and Read-Only Inference
+
+### 21. Vectorized Batch Validation & Single-Pass Pipeline Inference
+- **Decision:** Validate uploaded batch CSVs via column-wise NumPy/pandas boolean masks (`validate_batch_rows`), filter out invalid rows, and run `clean_data(drop_duplicates=False)`, `engineer_features`, and `predict_proba` once across the full valid DataFrame (returning `customer_id`, `churn_probability`, and `risk_band` only). For single predictions, pack the customer row and all counterfactual variants into one DataFrame so `predict_proba` runs once per request, and force `n_jobs=1` on loaded classifiers at prediction time.
+- **Why:** Running Pydantic validation, `clean_data`, and `predict_proba` inside a per-row loop (plus `@timed` INFO logs and joblib `n_jobs=-1` worker pool spawns) turned a 500-row upload into ~97s and blocked the async event loop. Vectorizing validation and batching `predict_proba` cuts 5,000-row scoring to under 1 second, while offloading batch execution via `run_in_threadpool` keeps `async def /api/health` instantaneous.
+- **Alternative considered:** Increasing Uvicorn worker count (masks per-row inefficiency and multiplies memory usage for the cached 7,043-customer cohort) or dropping row-level error reporting (hurts usability when a single malformed row appears in a bulk CSV).
+
+### 22. Read-Only API Logging & Bounded Frontend Requests
+- **Decision:** Disable file logging in the API lifespan (`setup_logging(enable_file_logging=False)`) so request handlers never write to `reports/` or `models/`, enforce a 5,000-row cap on batch CSV uploads alongside the 10 MB size limit, add a 15-second `AbortController` timeout with Retry callbacks across frontend pages, and update `run_all.ps1` / `run_all.bat` to launch Uvicorn from the project root with `--app-dir backend` and `PYTHONPATH=backend\src`.
+- **Why:** Ensures strict separation between offline training writes and online read-only serving, prevents browser controls from spinning indefinitely on stalled requests, and guarantees relative paths (`models/`, `configs/`) resolve reliably regardless of launcher entry.
+- **Alternative considered:** Writing rotating API logs into `reports/` (violates read-only serving guarantee) or relying on browser default fetch timeouts (several minutes).
+
+---
+
+## Stage 1: Lift and Cumulative Gain (Held-Out Test Set)
+
+### 23. Canonical Shared Train/Test Split & Startup Sanity Check
+- **Decision:** Expose a single `split_train_test` helper in `churn.models.trainer` using `config.split.seed`, `config.split.test_size`, and `stratify=y`, and reuse it across training, held-out lift/cumulative gain, retention planner backtesting, and drift reference baselines. At API startup, recompute ROC-AUC and PR-AUC on the held-out test set and assert they match `reports/metrics.json` within `1e-4`.
+- **Why:** Eliminates split drift or duplicated `train_test_split` logic across modules and guarantees that held-out evaluation insights (`GET /api/insights/lift`) reflect the exact unseen 1,409-customer test partition used during model benchmarking.
+- **Alternative considered:** Saving raw test predictions as a separate artifact in `models/` (violates the read-only/no-new-model-artifacts constraint and risks falling out of sync).
+
+### 24. Decile Lift & Cumulative Gain Chart on Held-Out Data
+- **Decision:** Partition held-out test predictions into 10 equal-count risk deciles (Decile 1 = highest predicted probability) via `np.array_split` and serve `GET /api/insights/lift` alongside a Cumulative Gain Recharts curve and decile table on the Models page.
+- **Why:** ROC-AUC measures global ranking quality across all thresholds, whereas decile lift and cumulative gain answer the direct marketing question: *"If we only contact the top 20% highest-risk customers, what fraction of total churners do we reach compared to random outreach?"*
+- **Alternative considered:** Computing lift on the full 7,043-customer cohort (would include training rows and artificially inflate capture rates).
+
+---
+
+## Stage 2: Retention ROI Planner
+
+### 25. Expected Net Gain Ranking with Analytical Random Baseline & Held-Out Backtest
+- **Decision:** Implement pure planner functions in `churn.services.planner` that compute `expected_net_i = p_i * success_rate * MonthlyCharges_i * retained_months - offer_cost`, rank descending, and select up to `floor(budget / offer_cost)` positive-value contacts. Compare against (a) the exact analytical expectation of random outreach of the same contact count (`contacted * mean(expected_net_all)`) and (b) a held-out test backtest applying the same contact fraction ranked by predicted probability and evaluated against true `Churn` outcomes.
+- **Why:** Ranking purely by churn probability wastes budget on low-MonthlyCharges accounts where the offer costs more than the expected saved revenue; ranking by `expected_net` aligns outreach with ROI. Pairing the cohort projection with a held-out true-label backtest prevents over-optimism from uncalibrated Random Forest scores or in-sample training customers.
+- **Alternative considered:** Monte Carlo sampling for the random baseline (adds non-deterministic noise between API calls) or ranking purely by churn probability (ignores customer LTV differences).
+
+---
+
+## Stage 3: What-If Simulator
+
+### 26. Counterfactual Simulation Reusing Single-Pass Pipeline Scoring & Consistency Validation
+- **Decision:** Implement `POST /api/what-if` and `GET /api/what-if/scenarios` backed by `churn.services.what_if`, validating domain values and cross-field consistency (rejecting `InternetService="No"` paired with `"Yes"` add-ons via HTTP 422), keeping `TotalCharges` unchanged (with explicit warning), and scoring `[baseline, scenario]` together through `ChurnPredictor._score_dataframe` so `clean_data` and `engineer_features` (`tenure_group`, `num_addon_services`, `avg_charge_per_tenure_month`, `high_risk_combo`) recompute identically.
+- **Why:** Guarantees zero train/serve or feature-derivation skew between standard predictions and counterfactual simulations while preventing physically impossible service bundles from producing misleading scores.
+- **Alternative considered:** Modifying `TotalCharges` synthetically when services change (unjustified because historical billed totals cannot be altered retroactively) or validating only in the frontend (leaves API unprotected).
+
+---
+
+## Stage 4: Data Quality and Drift Report for Uploads
+
+### 27. Non-Blocking PSI Drift & Schema Quality Report Using Shared Training Split
+- **Decision:** Compute upload data quality (`missing_columns`, `null_counts`, `out_of_range_counts`, `unseen_categories`) on the raw uploaded DataFrame and Population Stability Index (PSI) across the 19 raw input features (skipping `customerID` and `Churn`) against the in-memory training split reproduced via `split_train_test`, without storing any new artifacts on disk. Skip PSI with a clear explanation when fewer than 30 valid rows are present, and wrap report construction defensively so scoring never fails due to diagnostics.
+- **Why:** Detecting covariate shift (e.g., shifted `MonthlyCharges` or unseen payment methods) at upload time alerts operators before acting on degraded model scores, while zero new artifacts keeps the `models/` directory frozen and reproducible.
+- **Alternative considered:** Persisting reference histograms into `models/` (violates the constraint against new artifacts or modifying `models/`) or running KS tests per column (less interpretable across mixed numeric/categorical features than standardized PSI thresholds `< 0.1`, `0.1–0.25`, `> 0.25`).
+
+---
+
+## Stage 5: Docker, CI, and Documentation
+
+### 28. Build-Time Container Training & Multi-Stage Nginx Reverse Proxy
+- **Decision:** Exclude host `models/` via `.dockerignore`, train the backend container's own model inside `backend/Dockerfile` during `docker build` (`RUN python -m churn.cli train`), serve the React production bundle from `nginx:1.27-alpine` proxying `/api/` to `backend:8000` (`http://localhost:8080`), and verify backend, frontend, and Docker image builds in `.github/workflows/ci.yml`.
+- **Why:** Guarantees that containerized deployments never mutate or rely on the host's `models/` directory, eliminates CORS complexity via same-origin `/api/` reverse proxying, and ensures every pull request tests training, API tests, frontend build/lint, and Docker packaging automatically.
+- **Alternative considered:** Mounting host `./models` into the container at runtime (couples container reproducibility to local host artifacts) or exposing the Vite dev server in production (unsuitable for production static asset delivery).
+
 

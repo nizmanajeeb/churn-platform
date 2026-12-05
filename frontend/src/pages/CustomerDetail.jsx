@@ -21,6 +21,7 @@ import {
 import { api } from '../api/client';
 import { BorderedPanel, OrangeButton, RiskBadge } from '../components/BaseComponents';
 import { Gauge, Skeleton, ErrorState } from '../components/UIUtilities';
+import { WhatIfPanel } from '../components/WhatIfPanel';
 
 export function CustomerDetail() {
   const { id } = useParams();
@@ -227,6 +228,9 @@ export function CustomerDetail() {
           </div>
         </div>
       </BorderedPanel>
+
+      {/* What-If Simulator */}
+      <WhatIfPanel customerId={id} baseAttributes={attributes} />
 
       {/* Customer Full Attributes Table */}
       <BorderedPanel title="CUSTOMER ATTRIBUTES PROFILE" subtitle="Complete raw subscription parameters">

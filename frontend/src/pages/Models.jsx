@@ -19,6 +19,7 @@ import {
   ResponsiveContainer,
   CartesianGrid,
   ReferenceLine,
+  Legend,
 } from 'recharts';
 import { api } from '../api/client';
 import { BorderedPanel, OrangeButton } from '../components/BaseComponents';
@@ -29,6 +30,7 @@ export function Models() {
   const [selectedModel, setSelectedModel] = useState('');
   const [curvesData, setCurvesData] = useState(null);
   const [importanceData, setImportanceData] = useState([]);
+  const [liftData, setLiftData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -36,19 +38,23 @@ export function Models() {
   const [thresholdVal, setThresholdVal] = useState(0.25);
   const [thresholdSim, setThresholdSim] = useState(null);
   const [loadingSim, setLoadingSim] = useState(false);
+  const [curvesError, setCurvesError] = useState(null);
+  const [simError, setSimError] = useState(null);
 
   const fetchInitialData = async () => {
     try {
       setLoading(true);
       setError(null);
-      const [mRes, fRes] = await Promise.all([
+      const [mRes, fRes, lRes] = await Promise.all([
         api.getModels(),
         api.getFeatureImportance(),
+        api.getLiftInsights(),
       ]);
       setModelsData(mRes);
       setSelectedModel(mRes.active_model);
       setThresholdVal(mRes.threshold);
       setImportanceData(fRes);
+      setLiftData(lRes);
 
       // Fetch curves for active model
       const cRes = await api.getModelCurves(mRes.active_model);
@@ -70,22 +76,24 @@ export function Models() {
 
   const handleSelectModel = async (name) => {
     setSelectedModel(name);
+    setCurvesError(null);
     try {
       const cRes = await api.getModelCurves(name);
       setCurvesData(cRes);
     } catch (err) {
-      console.error('Failed to load curves for model:', err);
+      setCurvesError(err);
     }
   };
 
   const handleThresholdChange = async (val) => {
     setThresholdVal(val);
     setLoadingSim(true);
+    setSimError(null);
     try {
       const tRes = await api.simulateThreshold(val);
       setThresholdSim(tRes);
     } catch (err) {
-      console.error('Threshold simulation failed:', err);
+      setSimError(err);
     } finally {
       setLoadingSim(false);
     }
@@ -182,6 +190,9 @@ export function Models() {
       </BorderedPanel>
 
       {/* 2. Curves & Confusion Matrix */}
+      {curvesError && (
+        <ErrorState error={curvesError} retry={() => handleSelectModel(selectedModel)} />
+      )}
       {curvesData && (
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 'var(--space-4)' }}>
           
@@ -274,7 +285,9 @@ export function Models() {
           </div>
 
           {/* Real-time simulation metrics */}
-          {thresholdSim && (
+          {simError ? (
+            <ErrorState error={simError} retry={() => handleThresholdChange(thresholdVal)} />
+          ) : thresholdSim && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 'var(--space-3)' }}>
               <div className="panel-bordered" style={{ padding: '8px 12px' }}>
                 <div className="label-mono" style={{ fontSize: '10px' }}>EXPECTED COST</div>
@@ -331,6 +344,113 @@ export function Models() {
           </ResponsiveContainer>
         </div>
       </BorderedPanel>
+
+      {/* 5. Cumulative Gain & Decile Lift (Held-Out Test Set) */}
+      {liftData && (() => {
+        const gainChartData = [
+          { customersPct: 0, modelPct: 0, randomPct: 0 },
+          ...liftData.deciles.map((d) => ({
+            customersPct: d.cumulative_customers_pct,
+            modelPct: d.cumulative_churners_pct,
+            randomPct: d.cumulative_customers_pct,
+          })),
+        ];
+
+        return (
+          <BorderedPanel
+            title="CUMULATIVE GAIN & DECILE LIFT"
+            subtitle={`Computed on the held-out test set. (n = ${liftData.n_test.toLocaleString()}, baseline churn rate = ${(liftData.baseline_churn_rate * 100).toFixed(1)}%)`}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.3fr', gap: 'var(--space-6)', alignItems: 'start' }}>
+              {/* Cumulative Gain Chart */}
+              <div>
+                <div style={{ height: '280px', width: '100%' }}>
+                  <ResponsiveContainer>
+                    <LineChart data={gainChartData} margin={{ top: 10, right: 16, left: -10, bottom: 16 }}>
+                      <CartesianGrid strokeDasharray="2 2" stroke="var(--surface-alt)" />
+                      <XAxis
+                        dataKey="customersPct"
+                        type="number"
+                        domain={[0, 100]}
+                        tickFormatter={(v) => `${v}%`}
+                        stroke="var(--ink)"
+                        tick={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}
+                        label={{ value: '% Customers Contacted (Highest Risk First)', position: 'insideBottom', offset: -8, fontFamily: 'var(--font-mono)', fontSize: 10 }}
+                      />
+                      <YAxis
+                        domain={[0, 100]}
+                        tickFormatter={(v) => `${v}%`}
+                        stroke="var(--ink)"
+                        tick={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}
+                      />
+                      <Tooltip
+                        formatter={(val, name) => [`${Number(val).toFixed(1)}%`, name]}
+                        labelFormatter={(label) => `Top ${Number(label).toFixed(1)}% of customers`}
+                        contentStyle={{ background: 'var(--surface-card)', border: '2px solid var(--ink)', fontFamily: 'var(--font-mono)', fontSize: 11 }}
+                      />
+                      <Legend wrapperStyle={{ fontFamily: 'var(--font-mono)', fontSize: 11, paddingTop: '8px' }} />
+                      <Line
+                        type="monotone"
+                        dataKey="modelPct"
+                        name="Champion Model Gain"
+                        stroke="var(--accent-orange)"
+                        strokeWidth={2.5}
+                        dot={{ r: 3, fill: 'var(--accent-orange)', stroke: 'var(--ink)' }}
+                      />
+                      <Line
+                        type="linear"
+                        dataKey="randomPct"
+                        name="Random Baseline"
+                        stroke="var(--ink)"
+                        strokeWidth={1.5}
+                        strokeDasharray="4 4"
+                        dot={false}
+                      />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              {/* Decile Lift Table */}
+              <div className="table-container">
+                <table className="neo-table">
+                  <thead>
+                    <tr>
+                      <th>Decile</th>
+                      <th>Customers</th>
+                      <th>Churners</th>
+                      <th>Churn Rate</th>
+                      <th>Lift</th>
+                      <th>Cum. Cust %</th>
+                      <th>Cum. Churn %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {liftData.deciles.map((d) => (
+                      <tr key={d.decile} style={{ background: d.decile <= 2 ? '#FFF1EA' : 'transparent' }}>
+                        <td><strong>D{d.decile}</strong></td>
+                        <td>{d.customers}</td>
+                        <td>{d.churners}</td>
+                        <td>{(d.churn_rate * 100).toFixed(1)}%</td>
+                        <td><strong>{d.lift.toFixed(2)}x</strong></td>
+                        <td>{d.cumulative_customers_pct.toFixed(1)}%</td>
+                        <td><strong>{d.cumulative_churners_pct.toFixed(1)}%</strong></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div style={{ marginTop: '14px', padding: '10px 12px', background: 'var(--accent-yellow)', border: '2px solid var(--ink)', fontSize: '12px' }}>
+              <strong>Takeaway:</strong> Contacting the top 20% of customers by risk reaches{' '}
+              <strong>{liftData.summary.top20_capture_pct.toFixed(1)}%</strong> of churners (
+              <strong>{liftData.summary.top20_lift.toFixed(2)}x</strong> better than random).{' '}
+              <span style={{ color: 'var(--ink-muted)' }}>Computed on the held-out test set.</span>
+            </div>
+          </BorderedPanel>
+        );
+      })()}
 
       {/* 5. Limitations Panel */}
       <div
